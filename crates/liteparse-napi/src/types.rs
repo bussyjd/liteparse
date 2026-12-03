@@ -6,7 +6,7 @@ use napi_derive::napi;
 use liteparse::config::{
     CropBox, ImageMode, LiteParseConfig, OutputFormat, PageOrientationCorrection,
 };
-use liteparse::layout::{LayoutBlock, LayoutCell};
+use liteparse::layout::{LayoutBlock, LayoutCell, UnitClassPrediction};
 use liteparse::parser::ParseResult;
 use liteparse::types::{
     DocumentAnnotation, FormField, GraphicPrimitive, Page, ParsedPage, Rect, ScreenshotRect,
@@ -92,6 +92,10 @@ pub struct JsLiteParseConfig {
     /// items, tables with per-cell boxes, code, rules, figures) with bounding
     /// boxes as `ParsedPage.blocks`. Default false.
     pub extract_blocks: Option<bool>,
+    /// Surface raw 13-class LayoutNet unit predictions (`BLOCK_CLASSES`) on
+    /// `ParsedPage.unitClasses` and, when `extractBlocks` is enabled, on each
+    /// `LayoutBlock` (`unitClass` / `unitClassProbs`). Default false.
+    pub emit_unit_classes: Option<bool>,
     /// Extract AcroForm widget fields and values.
     pub extract_form_fields: Option<bool>,
     /// Extract the tagged-PDF logical structure tree.
@@ -266,6 +270,9 @@ impl JsLiteParseConfig {
         if let Some(v) = self.extract_blocks {
             cfg.extract_blocks = v;
         }
+        if let Some(v) = self.emit_unit_classes {
+            cfg.emit_unit_classes = v;
+        }
         if let Some(v) = self.extract_form_fields {
             cfg.extract_form_fields = v;
         }
@@ -383,6 +390,7 @@ impl JsLiteParseConfig {
             keep_clipped_text: Some(cfg.keep_clipped_text),
             extract_annotations: Some(cfg.extract_annotations),
             extract_blocks: Some(cfg.extract_blocks),
+            emit_unit_classes: Some(cfg.emit_unit_classes),
             extract_form_fields: Some(cfg.extract_form_fields),
             extract_structure_tree: Some(cfg.extract_structure_tree),
             extract_xfa_packets: Some(cfg.extract_xfa_packets),
@@ -724,6 +732,9 @@ pub struct JsParsedPage {
     /// Classified layout blocks in reading order; present only when
     /// `extractBlocks` is enabled.
     pub blocks: Option<Vec<JsLayoutBlock>>,
+    /// Per-unit 13-class LayoutNet predictions; present only when
+    /// `emitUnitClasses` is enabled.
+    pub unit_classes: Option<Vec<JsUnitClassPrediction>>,
     pub form_fields: Option<Vec<JsFormField>>,
     pub structure_tree: Option<JsStructureTree>,
 }
@@ -985,6 +996,29 @@ impl JsDocumentAnnotation {
     }
 }
 
+/// One unit's 13-class LayoutNet prediction (`BLOCK_CLASSES`).
+#[napi(object)]
+#[derive(Clone)]
+pub struct JsUnitClassPrediction {
+    pub bbox: JsAnnotationRect,
+    pub chars: u32,
+    pub label: String,
+    pub confidence: f64,
+    pub probs: Vec<f64>,
+}
+
+impl JsUnitClassPrediction {
+    fn from_rust(pred: &UnitClassPrediction) -> Self {
+        Self {
+            bbox: JsAnnotationRect::from_rust(&pred.bbox),
+            chars: pred.chars as u32,
+            label: pred.label.clone(),
+            confidence: pred.confidence as f64,
+            probs: pred.probs.iter().map(|&p| p as f64).collect(),
+        }
+    }
+}
+
 /// One table cell: its rendered text and the region it occupied. `bbox` is
 /// absent for cells with no ink behind them (padding for a ragged grid, or a
 /// merged run split at an estimated boundary).
@@ -1040,6 +1074,12 @@ pub struct JsLayoutBlock {
     /// from, sorted. For tables, the union of the cells'. Empty for `figure`
     /// and for a `rule` drawn as a stroke.
     pub text_item_indices: Vec<u32>,
+    /// Raw 13-class LayoutNet label (`BLOCK_CLASSES`) when `emitUnitClasses`
+    /// is enabled.
+    pub unit_class: Option<String>,
+    /// Character-weighted 13-class probability distribution over `BLOCK_CLASSES`
+    /// when `emitUnitClasses` is enabled.
+    pub unit_class_probs: Option<Vec<f64>>,
 }
 
 fn item_indices(indices: &[usize]) -> Vec<u32> {
@@ -1078,6 +1118,11 @@ impl JsLayoutBlock {
             format: block.format.clone(),
             bbox: block.bbox.as_ref().map(JsAnnotationRect::from_rust),
             text_item_indices: item_indices(&block.text_item_indices),
+            unit_class: block.unit_class.clone(),
+            unit_class_probs: block
+                .unit_class_probs
+                .as_ref()
+                .map(|probs| probs.iter().map(|&p| p as f64).collect()),
         }
     }
 }
@@ -1122,6 +1167,12 @@ impl JsParsedPage {
                 .blocks
                 .as_ref()
                 .map(|blocks| blocks.iter().map(JsLayoutBlock::from_rust).collect()),
+            unit_classes: page.unit_classes.as_ref().map(|classes| {
+                classes
+                    .iter()
+                    .map(JsUnitClassPrediction::from_rust)
+                    .collect()
+            }),
             form_fields: page
                 .form_fields
                 .as_ref()
@@ -1613,5 +1664,57 @@ mod tests {
         assert_eq!(js.shapes[0].bbox.width, 3.0);
         assert!(js.shapes[0].has_curve);
         assert_eq!(js.lines[0].stroke_width, Some(0.5));
+    }
+
+    #[test]
+    fn unit_classes_config_defaults_off_and_converts_predictions() {
+        let mut cfg = JsLiteParseConfig::from_rust(&LiteParseConfig::default());
+        assert_eq!(cfg.emit_unit_classes, Some(false));
+        cfg.emit_unit_classes = Some(true);
+        assert!(cfg.into_rust().unwrap().emit_unit_classes);
+
+        let mut probs = vec![0.01f32; 13];
+        probs[8] = 0.88; // Footnote
+        let pred = UnitClassPrediction {
+            bbox: Rect {
+                x: 10.0,
+                y: 700.0,
+                width: 200.0,
+                height: 10.0,
+            },
+            chars: 32,
+            label: "Footnote".to_string(),
+            confidence: 0.88,
+            probs: probs.clone(),
+        };
+        let js_pred = JsUnitClassPrediction::from_rust(&pred);
+        assert_eq!(js_pred.label, "Footnote");
+        assert_eq!(js_pred.chars, 32);
+        assert_eq!(js_pred.probs.len(), 13);
+        assert!((js_pred.confidence - 0.88).abs() < 1e-6);
+
+        let block = LayoutBlock {
+            kind: "paragraph".to_string(),
+            text: Some("1. Source: SEC 10-K".to_string()),
+            level: None,
+            bold: false,
+            italic: false,
+            ordered: None,
+            marker: None,
+            lines: None,
+            lang: None,
+            header: None,
+            rows: None,
+            header_rows: None,
+            id: None,
+            format: None,
+            bbox: Some(pred.bbox.clone()),
+            text_item_indices: vec![0],
+            unit_class: Some("Footnote".to_string()),
+            unit_class_probs: Some(probs),
+        };
+        let js_block = JsLayoutBlock::from_rust(&block);
+        assert_eq!(js_block.unit_class.as_deref(), Some("Footnote"));
+        assert_eq!(js_block.unit_class_probs.as_ref().unwrap().len(), 13);
     }
 }

@@ -562,6 +562,11 @@ pub struct ParsedPage {
     /// without the font metadata the classifier needs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Vec<crate::layout::LayoutBlock>>,
+    /// Per-unit 13-class LayoutNet predictions when `emit_unit_classes` is
+    /// true. `None` means emission was disabled; `Some([])` means enabled with
+    /// no layout-model unit predictions on this page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit_classes: Option<Vec<crate::layout::UnitClassPrediction>>,
     /// Tilt (degrees) the OCR merge removed from this page's OCR items
     /// (`Page::ocr_deskew`), carried through projection. While set, the OCR item,
     /// word, block and table-cell boxes are still in the upright frame;

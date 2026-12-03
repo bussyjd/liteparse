@@ -227,10 +227,12 @@ fn apply_layout(
             // A page with no structural decomposition reports an empty list,
             // not `None` — extraction *was* enabled, there was just nothing to
             // decompose.
-            page.blocks = Some(stages::layout_blocks(
-                page,
-                blocks.as_deref().unwrap_or_default(),
-            ));
+            let raw = blocks.as_deref().unwrap_or_default();
+            page.blocks = Some(if config.emit_unit_classes {
+                stages::layout_blocks_with_unit_classes(page, raw)
+            } else {
+                stages::layout_blocks(page, raw)
+            });
         }
         if wants_markdown {
             page_md.push(stages::render_page_markdown(page, blocks.as_deref()));
@@ -1106,6 +1108,12 @@ impl LiteParse {
             t2.duration_since(t_ocr).as_secs_f64() * 1000.0
         ));
 
+        if self.config.emit_unit_classes {
+            for page in parsed_pages.iter_mut() {
+                page.unit_classes = Some(stages::unit_classes(page));
+            }
+        }
+
         let laid_out = apply_layout(self, &mut parsed_pages, &outline);
         let mut full_text = if let Some(md) = laid_out {
             let t3 = web_time::Instant::now();
@@ -1182,6 +1190,11 @@ impl LiteParse {
     pub fn parse_from_pages(&self, pages: Vec<Page>, outline: Vec<OutlineTarget>) -> ParseResult {
         let total_pages = pages.len().min(u32::MAX as usize) as u32;
         let mut parsed_pages = self.project(pages);
+        if self.config.emit_unit_classes {
+            for page in parsed_pages.iter_mut() {
+                page.unit_classes = Some(stages::unit_classes(page));
+            }
+        }
 
         let full_text = if let Some(md) = apply_layout(self, &mut parsed_pages, &outline) {
             md
@@ -1285,7 +1298,14 @@ impl LiteParse {
                 blocks
                     .iter_mut()
                     .for_each(stages::PositionedBlock::clear_text_items);
-                page.blocks = Some(stages::layout_blocks(page, &blocks));
+                page.blocks = Some(if self.config.emit_unit_classes {
+                    stages::layout_blocks_with_unit_classes(page, &blocks)
+                } else {
+                    stages::layout_blocks(page, &blocks)
+                });
+            }
+            if self.config.emit_unit_classes {
+                page.unit_classes = Some(stages::unit_classes(page));
             }
             page.complexity = stats;
             if !self.config.extract_content_bounds {
@@ -1883,6 +1903,7 @@ mod tests {
             form_fields: None,
             structure_tree: None,
             blocks: None,
+            unit_classes: None,
             ocr_deskew: None,
         }];
         let mut full_text = pages[0].markdown.clone();

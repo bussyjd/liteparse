@@ -17,6 +17,48 @@ use serde::{Deserialize, Serialize};
 use crate::markdown_layout::{Block, Cell, PositionedBlock, SpanCell};
 use crate::types::{ParsedPage, Rect, TextItem};
 
+/// One unit's 13-class LayoutNet prediction, surfaced on
+/// `ParsedPage.unit_classes` when `LiteParseConfig::emit_unit_classes` is
+/// enabled.
+///
+/// `probs` is the softmax distribution aligned with
+/// [`crate::table_model::BLOCK_CLASSES`]: `Text`, `Heading`, `Title`,
+/// `PageHeader`, `PageFooter`, `List`, `Table`, `Caption`, `Footnote`,
+/// `Formula`, `Code`, `FigureText`, `KeyValue`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UnitClassPrediction {
+    pub bbox: Rect,
+    pub chars: usize,
+    /// Top predicted class label from `BLOCK_CLASSES` (argmax of `probs`).
+    pub label: String,
+    /// Softmax probability of `label`.
+    pub confidence: f32,
+    /// Full 13-class softmax distribution aligned with `BLOCK_CLASSES`.
+    pub probs: Vec<f32>,
+}
+
+impl From<&crate::table_model::UnitClass> for UnitClassPrediction {
+    fn from(u: &crate::table_model::UnitClass) -> Self {
+        let (_, label, confidence) = u.top_class().unwrap_or((0, "Text", 0.0));
+        UnitClassPrediction {
+            bbox: u.bbox.clone(),
+            chars: u.chars,
+            label: label.to_string(),
+            confidence,
+            probs: u.probs.clone(),
+        }
+    }
+}
+
+/// Convert a page's internal `model_classes` into public
+/// [`UnitClassPrediction`] entries.
+pub(crate) fn unit_classes_for_page(page: &ParsedPage) -> Vec<UnitClassPrediction> {
+    page.model_classes
+        .iter()
+        .map(UnitClassPrediction::from)
+        .collect()
+}
+
 /// One table cell: its rendered text and the region it occupied.
 ///
 /// `bbox` is `None` for cells with no ink behind them — padding inserted to
@@ -141,6 +183,16 @@ pub struct LayoutBlock {
     /// and for a `rule` drawn as a stroke.
     #[serde(default)]
     pub text_item_indices: Vec<usize>,
+    /// Raw 13-class LayoutNet label (`BLOCK_CLASSES`, e.g. `Caption`,
+    /// `Footnote`, `Formula`, `KeyValue`, `Title`, `Heading`, `PageHeader`,
+    /// `PageFooter`) when `emit_unit_classes` is enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit_class: Option<String>,
+    /// Character-weighted 13-class probability distribution over `BLOCK_CLASSES`
+    /// aggregated across units inside this block when `emit_unit_classes` is
+    /// enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit_class_probs: Option<Vec<f32>>,
 }
 
 impl LayoutBlock {
@@ -163,6 +215,8 @@ impl LayoutBlock {
             format: None,
             bbox,
             text_item_indices: Vec::new(),
+            unit_class: None,
+            unit_class_probs: None,
         }
     }
 }
@@ -260,6 +314,21 @@ pub(crate) fn with_model_blocks(
     page: &ParsedPage,
     heuristic: Vec<LayoutBlock>,
 ) -> Vec<LayoutBlock> {
+    with_model_blocks_inner(page, heuristic, false)
+}
+
+pub(crate) fn with_model_blocks_and_classes(
+    page: &ParsedPage,
+    heuristic: Vec<LayoutBlock>,
+) -> Vec<LayoutBlock> {
+    with_model_blocks_inner(page, heuristic, true)
+}
+
+fn with_model_blocks_inner(
+    page: &ParsedPage,
+    heuristic: Vec<LayoutBlock>,
+    emit_unit_classes: bool,
+) -> Vec<LayoutBlock> {
     let kept: Vec<LayoutBlock> = heuristic
         .into_iter()
         .filter(|b| {
@@ -289,19 +358,22 @@ pub(crate) fn with_model_blocks(
         if inside(&m.bbox) || m.text.trim().is_empty() {
             continue;
         }
-        let (kind, level): (&'static str, Option<u8>) =
-            match crate::table_model::BLOCK_CLASSES[m.class] {
-                "Title" => ("heading", Some(1)),
-                "Heading" => ("heading", Some(2)),
-                "PageHeader" => ("page_header", None),
-                "PageFooter" => ("page_footer", None),
-                "List" => ("list_item", None),
-                "Code" => ("code", None),
-                "Table" | "FigureText" => continue,
-                _ => ("paragraph", None),
-            };
+        let class_name = crate::table_model::BLOCK_CLASSES[m.class];
+        let (kind, level): (&'static str, Option<u8>) = match class_name {
+            "Title" => ("heading", Some(1)),
+            "Heading" => ("heading", Some(2)),
+            "PageHeader" => ("page_header", None),
+            "PageFooter" => ("page_footer", None),
+            "List" => ("list_item", None),
+            "Code" => ("code", None),
+            "Table" | "FigureText" => continue,
+            _ => ("paragraph", None),
+        };
         let mut b = LayoutBlock::of(kind, Some(m.bbox.clone()));
         b.level = level;
+        if emit_unit_classes {
+            b.unit_class = Some(class_name.to_string());
+        }
         let r = &m.bbox;
         b.text_item_indices = page
             .text_items
@@ -329,7 +401,59 @@ pub(crate) fn with_model_blocks(
     clip_to_page(&mut out, page.page_width, page.page_height);
     let order = xy_cut_order(&out, page.page_width * page.page_height);
     let mut slots: Vec<Option<LayoutBlock>> = out.into_iter().map(Some).collect();
-    order.into_iter().filter_map(|i| slots[i].take()).collect()
+    let mut ordered: Vec<LayoutBlock> = order.into_iter().filter_map(|i| slots[i].take()).collect();
+    if emit_unit_classes {
+        attach_block_unit_classes(page, &mut ordered);
+    }
+    ordered
+}
+
+/// Populate `unit_class_probs` (character-weighted average of every
+/// `page.model_classes` unit whose centre falls inside the block's bbox) and
+/// fill `unit_class` from the argmax when not already set from a `ModelBlock`.
+pub(crate) fn attach_block_unit_classes(page: &ParsedPage, blocks: &mut [LayoutBlock]) {
+    if page.model_classes.is_empty() {
+        return;
+    }
+    for block in blocks.iter_mut() {
+        let Some(ref r) = block.bbox else {
+            continue;
+        };
+        let mut acc: Vec<f32> = Vec::new();
+        let mut total_weight = 0.0f32;
+        for u in &page.model_classes {
+            if u.probs.is_empty() {
+                continue;
+            }
+            let cx = u.bbox.x + u.bbox.width / 2.0;
+            let cy = u.bbox.y + u.bbox.height / 2.0;
+            if r.x <= cx && cx <= r.x + r.width && r.y <= cy && cy <= r.y + r.height {
+                if acc.len() < u.probs.len() {
+                    acc.resize(u.probs.len(), 0.0);
+                }
+                let w = u.chars.max(1) as f32;
+                for (dst, &p) in acc.iter_mut().zip(&u.probs) {
+                    *dst += p * w;
+                }
+                total_weight += w;
+            }
+        }
+        if total_weight > 0.0 && !acc.is_empty() {
+            for v in &mut acc {
+                *v /= total_weight;
+            }
+            if block.unit_class.is_none()
+                && let Some((idx, _)) = acc
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                && let Some(&label) = crate::table_model::BLOCK_CLASSES.get(idx)
+            {
+                block.unit_class = Some(label.to_string());
+            }
+            block.unit_class_probs = Some(acc);
+        }
+    }
 }
 
 /// Block indices in reading order by recursive XY-cut over the block boxes: a region splits at a
@@ -706,6 +830,7 @@ mod tests {
             form_fields: None,
             structure_tree: None,
             blocks: None,
+            unit_classes: None,
             ocr_deskew: None,
             model_tables: Vec::new(),
             model_classes: Vec::new(),
@@ -738,5 +863,108 @@ mod tests {
             out[1].rows.as_ref().unwrap()[0][0].text_item_indices,
             vec![1]
         );
+    }
+
+    #[test]
+    fn unit_class_head_surfaces_13_classes_only_when_opted_in() {
+        let mut caption_probs = vec![0.01f32; 13];
+        caption_probs[7] = 0.88; // Caption
+        let mut formula_probs = vec![0.01f32; 13];
+        formula_probs[9] = 0.88; // Formula
+        let mut kv_probs = vec![0.01f32; 13];
+        kv_probs[12] = 0.88; // KeyValue
+
+        let page = ParsedPage {
+            page_number: 1,
+            page_label: None,
+            page_width: 612.0,
+            page_height: 792.0,
+            content_bounds: None,
+            text: String::new(),
+            markdown: String::new(),
+            text_items: vec![
+                item(rect(50.0, 100.0, 200.0, 12.0)),
+                item(rect(50.0, 140.0, 200.0, 12.0)),
+                item(rect(50.0, 180.0, 200.0, 12.0)),
+            ],
+            projected_lines: vec![],
+            regions: crate::types::Region::default(),
+            graphics: vec![],
+            vector_graphics: None,
+            figures: vec![],
+            projected_item_frames: vec![],
+            struct_nodes: vec![],
+            image_refs: vec![],
+            complexity: None,
+            annotations: None,
+            form_fields: None,
+            structure_tree: None,
+            blocks: None,
+            unit_classes: None,
+            ocr_deskew: None,
+            model_tables: Vec::new(),
+            model_classes: vec![
+                crate::table_model::UnitClass {
+                    bbox: rect(50.0, 100.0, 200.0, 12.0),
+                    chars: 24,
+                    probs: caption_probs.clone(),
+                },
+                crate::table_model::UnitClass {
+                    bbox: rect(50.0, 140.0, 200.0, 12.0),
+                    chars: 10,
+                    probs: formula_probs.clone(),
+                },
+                crate::table_model::UnitClass {
+                    bbox: rect(50.0, 180.0, 200.0, 12.0),
+                    chars: 18,
+                    probs: kv_probs.clone(),
+                },
+            ],
+            model_blocks: vec![
+                crate::table_model::ModelBlock {
+                    bbox: rect(50.0, 100.0, 200.0, 12.0),
+                    class: 7, // Caption
+                    text: "Figure 1: Quarterly revenue".into(),
+                },
+                crate::table_model::ModelBlock {
+                    bbox: rect(50.0, 140.0, 200.0, 12.0),
+                    class: 9, // Formula
+                    text: "E = mc^2".into(),
+                },
+                crate::table_model::ModelBlock {
+                    bbox: rect(50.0, 180.0, 200.0, 12.0),
+                    class: 12, // KeyValue
+                    text: "Invoice #: 1042".into(),
+                },
+            ],
+        };
+
+        // Per-unit predictions preserve all 13 probabilities and argmax labels.
+        let units = unit_classes_for_page(&page);
+        assert_eq!(units.len(), 3);
+        assert_eq!(units[0].label, "Caption");
+        assert!((units[0].confidence - 0.88).abs() < 1e-6);
+        assert_eq!(units[0].probs.len(), 13);
+        assert_eq!(units[1].label, "Formula");
+        assert_eq!(units[2].label, "KeyValue");
+
+        // Default path (emit_unit_classes = false) keeps unit_class / probs omitted.
+        let default_blocks = with_model_blocks(&page, Vec::new());
+        assert_eq!(default_blocks.len(), 3);
+        for b in &default_blocks {
+            assert_eq!(b.kind, "paragraph");
+            assert!(b.unit_class.is_none());
+            assert!(b.unit_class_probs.is_none());
+        }
+
+        // Opt-in path (emit_unit_classes = true) preserves the 13-class head on every block.
+        let enriched = with_model_blocks_and_classes(&page, Vec::new());
+        assert_eq!(enriched.len(), 3);
+        assert_eq!(enriched[0].kind, "paragraph");
+        assert_eq!(enriched[0].unit_class.as_deref(), Some("Caption"));
+        assert_eq!(enriched[0].unit_class_probs.as_ref().unwrap().len(), 13);
+        assert!((enriched[0].unit_class_probs.as_ref().unwrap()[7] - 0.88).abs() < 1e-6);
+        assert_eq!(enriched[1].unit_class.as_deref(), Some("Formula"));
+        assert_eq!(enriched[2].unit_class.as_deref(), Some("KeyValue"));
     }
 }

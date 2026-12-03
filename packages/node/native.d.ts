@@ -102,6 +102,12 @@ export interface JsLiteParseConfig {
    * boxes as `ParsedPage.blocks`. Default false.
    */
   extractBlocks?: boolean
+  /**
+   * Surface raw 13-class LayoutNet unit predictions (`BLOCK_CLASSES`) on
+   * `ParsedPage.unitClasses` and, when `extractBlocks` is enabled, on each
+   * `LayoutBlock` (`unitClass` / `unitClassProbs`). Default false.
+   */
+  emitUnitClasses?: boolean
   /** Extract AcroForm widget fields and values. */
   extractFormFields?: boolean
   /** Extract the tagged-PDF logical structure tree. */
@@ -314,6 +320,11 @@ export interface JsParsedPage {
    * `extractBlocks` is enabled.
    */
   blocks?: Array<JsLayoutBlock>
+  /**
+   * Per-unit 13-class LayoutNet predictions; present only when
+   * `emitUnitClasses` is enabled.
+   */
+  unitClasses?: Array<JsUnitClassPrediction>
   formFields?: Array<JsFormField>
   structureTree?: JsStructureTree
 }
@@ -401,6 +412,14 @@ export interface JsFormField {
   options: Array<string>
   selectedOptions: Array<string>
 }
+/** One unit's 13-class LayoutNet prediction (`BLOCK_CLASSES`). */
+export interface JsUnitClassPrediction {
+  bbox: JsAnnotationRect
+  chars: number
+  label: string
+  confidence: number
+  probs: Array<number>
+}
 /**
  * One table cell: its rendered text and the region it occupied. `bbox` is
  * absent for cells with no ink behind them (padding for a ragged grid, or a
@@ -471,6 +490,16 @@ export interface JsLayoutBlock {
    * and for a `rule` drawn as a stroke.
    */
   textItemIndices: Array<number>
+  /**
+   * Raw 13-class LayoutNet label (`BLOCK_CLASSES`) when `emitUnitClasses`
+   * is enabled.
+   */
+  unitClass?: string
+  /**
+   * Character-weighted 13-class probability distribution over `BLOCK_CLASSES`
+   * when `emitUnitClasses` is enabled.
+   */
+  unitClassProbs?: Array<number>
 }
 export interface JsParseResult {
   /** Total source-document pages before target/max-page filtering. */

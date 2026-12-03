@@ -68,6 +68,8 @@ pub(crate) struct JsonPage {
     pub structure_tree: Option<StructureTree>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Vec<crate::layout::LayoutBlock>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit_classes: Option<Vec<crate::layout::UnitClassPrediction>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -168,6 +170,7 @@ pub(crate) fn build_json(pages: &[ParsedPage], extract_text_metadata: bool) -> P
                 form_fields: page.form_fields.clone(),
                 structure_tree: page.structure_tree.clone(),
                 blocks: page.blocks.clone(),
+                unit_classes: page.unit_classes.clone(),
             })
             .collect(),
     }
@@ -266,6 +269,7 @@ mod tests {
             form_fields: None,
             structure_tree: None,
             blocks: None,
+            unit_classes: None,
             ocr_deskew: None,
         }
     }

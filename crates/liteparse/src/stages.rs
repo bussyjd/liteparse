@@ -740,6 +740,26 @@ pub fn layout_blocks(page: &ParsedPage, blocks: &[PositionedBlock]) -> Vec<Layou
     }
 }
 
+/// Like [`layout_blocks`], also populating each block's 13-class LayoutNet
+/// `unit_class` and `unit_class_probs` when model predictions are available.
+pub fn layout_blocks_with_unit_classes(
+    page: &ParsedPage,
+    blocks: &[PositionedBlock],
+) -> Vec<LayoutBlock> {
+    let mut heuristic = crate::layout::blocks_for_page(page, blocks);
+    if page.model_blocks.is_empty() {
+        crate::layout::attach_block_unit_classes(page, &mut heuristic);
+        heuristic
+    } else {
+        crate::layout::with_model_blocks_and_classes(page, heuristic)
+    }
+}
+
+/// Per-unit 13-class LayoutNet predictions for `page` (`ParsedPage::unit_classes`).
+pub fn unit_classes(page: &ParsedPage) -> Vec<crate::layout::UnitClassPrediction> {
+    crate::layout::unit_classes_for_page(page)
+}
+
 /// Point duplicate-image figure references at the canonical image's file
 /// name, in every page's markdown and in `full_text`. Only the canonical
 /// image is written to disk, so a `![](img_p2_1.jpg)` for a duplicate
@@ -874,6 +894,9 @@ fn rotate_back_page(page: &mut ParsedPage, deg: f32) {
             }
         }
     }
+    for uc in page.unit_classes.iter_mut().flatten() {
+        rect(&mut uc.bbox);
+    }
 }
 
 // ── Screenshots ────────────────────────────────────────────────────────
@@ -989,6 +1012,7 @@ mod tests {
             form_fields: None,
             structure_tree: None,
             blocks: None,
+            unit_classes: None,
             ocr_deskew: None,
         }
     }

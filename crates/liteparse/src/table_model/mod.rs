@@ -179,11 +179,24 @@ fn faint_mask(t: &str) -> String {
 
 /// One unit's block class probabilities (layout models): its box on the page (points, top-left
 /// origin), character count, and softmax over `BLOCK_CLASSES`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct UnitClass {
     pub bbox: crate::types::Rect,
     pub chars: usize,
     pub probs: Vec<f32>,
+}
+
+impl UnitClass {
+    /// Index, label (from [`BLOCK_CLASSES`]), and probability of the highest-scoring class.
+    pub fn top_class(&self) -> Option<(usize, &'static str, f32)> {
+        let (idx, &prob) = self
+            .probs
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))?;
+        let label = *BLOCK_CLASSES.get(idx)?;
+        Some((idx, label, prob))
+    }
 }
 
 /// Block classes of a layout model's class head (build_grounded.py BLOCK_CLASSES).

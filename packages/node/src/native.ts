@@ -56,6 +56,7 @@ export interface LiteParseNativeConfig {
   extractFormFields?: boolean;
   extractStructureTree?: boolean;
   extractBlocks?: boolean;
+  emitUnitClasses?: boolean;
   extractXfaPackets?: boolean;
   extractDocumentMetadata?: boolean;
   extractContentBounds?: boolean;
@@ -168,6 +169,15 @@ export interface NativeParsedPage {
   formFields?: NativeFormField[];
   structureTree?: NativeStructureTree;
   blocks?: NativeLayoutBlock[];
+  unitClasses?: NativeUnitClassPrediction[];
+}
+
+export interface NativeUnitClassPrediction {
+  bbox: NativeRect;
+  chars: number;
+  label: string;
+  confidence: number;
+  probs: number[];
 }
 
 export interface NativeLayoutCell {
@@ -192,6 +202,8 @@ export interface NativeLayoutBlock {
   format?: string;
   bbox?: NativeRect;
   textItemIndices: number[];
+  unitClass?: string;
+  unitClassProbs?: number[];
 }
 
 export interface NativeStructureAttribute {

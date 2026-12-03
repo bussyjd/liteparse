@@ -96,6 +96,12 @@ export interface LiteParseConfig {
    * consumes, exposed as data; enabling it never changes the rendered Markdown.
    */
   extractBlocks: boolean;
+  /**
+   * Surface raw 13-class LayoutNet unit predictions (`BLOCK_CLASSES`) on
+   * `ParsedPage.unitClasses` and, when `extractBlocks` is also enabled, on
+   * each `LayoutBlock` (`unitClass` / `unitClassProbs`). Default: false.
+   */
+  emitUnitClasses: boolean;
   /** Extract raw XFA packets (name + XML content) into `ParseResult.xfaPackets` (default: false). */
   extractXfaPackets: boolean;
   /**
@@ -334,6 +340,20 @@ export interface ParsedPage {
    * `extractBlocks` is enabled.
    */
   blocks?: LayoutBlock[];
+  /**
+   * Per-unit 13-class LayoutNet predictions (`BLOCK_CLASSES`). Present only
+   * when `emitUnitClasses` is enabled.
+   */
+  unitClasses?: UnitClassPrediction[];
+}
+
+/** One unit's 13-class LayoutNet prediction (`BLOCK_CLASSES`). */
+export interface UnitClassPrediction {
+  bbox: Rect;
+  chars: number;
+  label: string;
+  confidence: number;
+  probs: number[];
 }
 
 /** One table cell: its text and the region of the page it was read from. */
@@ -392,6 +412,10 @@ export interface LayoutBlock {
    * for a `rule` drawn as a stroke.
    */
   textItemIndices: number[];
+  /** Raw 13-class LayoutNet label (`BLOCK_CLASSES`) when `emitUnitClasses` is enabled. */
+  unitClass?: string;
+  /** Character-weighted 13-class probabilities over `BLOCK_CLASSES` when `emitUnitClasses` is enabled. */
+  unitClassProbs?: number[];
 }
 
 export type StructureAttributeValue = boolean | number | string;
@@ -719,6 +743,7 @@ export class LiteParse {
       extractFormFields: userConfig.extractFormFields,
       extractStructureTree: userConfig.extractStructureTree,
       extractBlocks: userConfig.extractBlocks,
+      emitUnitClasses: userConfig.emitUnitClasses,
       extractXfaPackets: userConfig.extractXfaPackets,
       extractDocumentMetadata: userConfig.extractDocumentMetadata,
       extractContentBounds: userConfig.extractContentBounds,
@@ -786,6 +811,7 @@ export class LiteParse {
       extractFormFields: resolved.extractFormFields ?? false,
       extractStructureTree: resolved.extractStructureTree ?? false,
       extractBlocks: resolved.extractBlocks ?? false,
+      emitUnitClasses: resolved.emitUnitClasses ?? false,
       extractXfaPackets: resolved.extractXfaPackets ?? false,
       extractDocumentMetadata: resolved.extractDocumentMetadata ?? false,
       extractContentBounds: resolved.extractContentBounds ?? false,
@@ -1038,6 +1064,7 @@ function toPage(p: NativeParsedPage): ParsedPage {
       ? { roots: p.structureTree.roots.map(toStructureTreeElement) }
       : undefined,
     blocks: p.blocks as LayoutBlock[] | undefined,
+    unitClasses: p.unitClasses as UnitClassPrediction[] | undefined,
   };
 }
 

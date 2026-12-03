@@ -159,6 +159,14 @@ pub struct LiteParseConfig {
     /// Markdown.
     #[serde(default)]
     pub extract_blocks: bool,
+    /// Surface raw 13-class LayoutNet unit predictions (`BLOCK_CLASSES`:
+    /// `Text`, `Heading`, `Title`, `PageHeader`, `PageFooter`, `List`, `Table`,
+    /// `Caption`, `Footnote`, `Formula`, `Code`, `FigureText`, `KeyValue`) on
+    /// `ParsedPage.unit_classes` and, when `extract_blocks` is also enabled,
+    /// on each `LayoutBlock` (`unit_class` / `unit_class_probs`). Default
+    /// `false`.
+    #[serde(default)]
+    pub emit_unit_classes: bool,
     /// Emit each page's `content_bounds`: the union bbox of its top-level
     /// content objects in viewport coords (visible content extent). Default
     /// `false` to keep the default output shape unchanged. Content bounds are
@@ -441,6 +449,7 @@ impl Default for LiteParseConfig {
             extract_form_fields: false,
             extract_structure_tree: false,
             extract_blocks: false,
+            emit_unit_classes: false,
             extract_content_bounds: false,
             extract_xfa_packets: false,
             extract_document_metadata: false,
